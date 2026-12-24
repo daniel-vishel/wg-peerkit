@@ -163,7 +163,8 @@ def render(ip, server, *, qr, conf, nm):
             f"[connection]\nid={server.iface}\nuuid={uuid.uuid4()}\n"
             f"type=wireguard\ninterface-name={server.iface}\nautoconnect=false\n\n"
             f"[wireguard]\nprivate-key={private}\npeer-routes=true\n"
-            "ip4-auto-default-route=true\nip6-auto-default-route=true\n\n"
+            # NetworkManager keyfiles encode these ternary settings as integers.
+            "ip4-auto-default-route=1\nip6-auto-default-route=1\n\n"
             f"[wireguard-peer.{server.public}]\nendpoint={server.endpoint}\n"
             "allowed-ips=0.0.0.0/0;::/0;\npersistent-keepalive=25\n\n"
             f"[ipv4]\nmethod=manual\naddress1={ip}/32\ndns={server.dns};\n"
@@ -216,7 +217,7 @@ def deliver(ip, image, files):
                 print("Copy before pressing Enter. Each file contains the same private key.")
                 for path in paths:
                     print(path)
-            input("Peer active. Enter closes this export. Ctrl+C revokes access. ")
+            input("Peer active. Enter keeps access and closes export. Ctrl+C revokes access. ")
         finally:
             if image:
                 print("\033[H\033[2J\033[?1049l", end="", flush=True)

@@ -184,6 +184,8 @@ class Enrollment(unittest.TestCase):
         self.assertEqual(nm["wireguard"]["private-key"], conf["Interface"]["PrivateKey"])
         self.assertEqual(nm["ipv4"]["address1"], conf["Interface"]["Address"])
         self.assertEqual(nm["ipv4"]["dns"], conf["Interface"]["DNS"] + ";")
+        for family in ("ip4", "ip6"):
+            self.assertEqual(nm["wireguard"][f"{family}-auto-default-route"], "1")
         self.assertFalse(nm["connection"].getboolean("autoconnect"))
         self.assertEqual(nm["wireguard-peer." + sample(3)]["endpoint"], conf["Peer"]["Endpoint"])
         self.assertNotIn(sample(12), (self.folder / "laptop.peer").read_text())
