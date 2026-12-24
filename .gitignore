@@ -1,0 +1,18 @@
+# Never commit live settings, peer records, profiles, or QR exports.
+settings.json
+*.peer
+*.conf
+*.nmconnection
+*.key
+*.pub
+*.pem
+*.psk
+*.png
+*.svg
+*.zip
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/

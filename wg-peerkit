@@ -1,0 +1,333 @@
+#!/usr/bin/python3 -I
+"""Manage peers on a dedicated Linux WireGuard interface."""
+import argparse
+import base64
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+
+DIR = Path("/etc/wg-peerkit")
+RUNTIME = Path("/run")
+WG, QR = "/usr/bin/wg", "/usr/bin/qrencode"
+IP = shutil.which("ip", path="/usr/sbin:/usr/bin:/sbin:/bin") or "/usr/sbin/ip"
+PRIVATE_RANGES = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def run(*args, data=None):
+    return subprocess.run(args, input=data, text=True, encoding="utf-8",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          check=True, timeout=10).stdout.strip()
+
+
+def key(text):
+    msg = "Invalid WireGuard key. Check that the server interface has a key."
+    require(isinstance(text, str) and re.fullmatch(r"[a-zA-Z0-9+/]{43}=", text), msg)
+    raw = base64.b64decode(text, validate=True)
+    require(raw != bytes(32) and base64.b64encode(raw).decode() == text, msg)
+    return text
+
+
+def device(name):
+    require(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", name),
+            "Use 1-31 lowercase letters, digits, hyphens or underscores. Start with a letter or digit.")
+    return name
+
+
+@dataclass(frozen=True)
+class Server:
+    iface: str
+    address: ipaddress.IPv4Interface
+    public: str
+    endpoint: str
+    dns: ipaddress.IPv4Address
+
+
+def settings(expected=None):
+    config = json.loads((DIR / "settings.json").read_text())
+    require(isinstance(config, dict), "Expected a JSON object in settings.json.")
+    iface = config["interface"]
+    require(isinstance(iface, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}", iface),
+            "Invalid interface name.")
+    require(expected is None or iface == expected, "Interface mismatch. Check settings.json.")
+    host = config["endpoint"]
+    require(isinstance(host, str) and len(host) <= 253 and "." in host and
+            all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in host.split(".")), "Set endpoint to an IPv4 address or a DNS name without a port.")
+    if re.fullmatch(r"[\d.]+", host):
+        ipaddress.IPv4Address(host)
+    require(isinstance(config["dns"], str), "Set dns to an IPv4 address.")
+    dns = ipaddress.IPv4Address(config["dns"])
+    require(not (dns.is_loopback or dns.is_unspecified or dns.is_multicast) and
+            host != str(dns), "Set dns to an IPv4 resolver reachable through the tunnel, separate from the endpoint.")
+    addresses = json.loads(run(IP, "-j", "-4", "addr", "show", "dev", iface))[0]["addr_info"]
+    require(len(addresses) == 1, "Expected one IPv4 address on the interface.")
+    addr = addresses[0]
+    address = ipaddress.IPv4Interface((addr["local"], addr["prefixlen"]))
+    net = address.network
+    require(any(net.subnet_of(r) for r in PRIVATE_RANGES) and 16 <= net.prefixlen <= 30
+            and net.network_address < address.ip < net.broadcast_address,
+            "Use a private IPv4 interface address with a /16 to /30 prefix.")
+    public = key(run(WG, "show", iface, "public-key"))
+    port = config["port"] if "port" in config else int(run(WG, "show", iface, "listen-port"))
+    require(type(port) is int and 0 < port <= 65535, "Invalid UDP port.")
+    return Server(iface, address, public, f"{host}:{port}", dns)
+
+
+def load(server):
+    peers = {}
+    for path in sorted(DIR.glob("*.peer")):
+        name = device(path.stem)
+        iface, server_key, ip, pub = path.read_text().split()
+        require((iface, server_key) == (server.iface, server.public),
+                "Saved peers belong to a different interface or server key.")
+        peers[name] = (ipaddress.IPv4Address(ip), key(pub))
+    for column in (0, 1):
+        require(len({row[column] for row in peers.values()}) == len(peers),
+                "Duplicate address or public key in the peer registry.")
+    return peers
+
+
+@contextmanager
+def locked(expected=None):
+    with (DIR / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        server = settings(expected)
+        yield server, load(server)
+
+
+def check_live(peers, server):
+    """Refuse to replace an unknown peer or take over a manually assigned route."""
+    net = server.address.network
+    for ip, pub in peers.values():
+        require(net.network_address < ip < net.broadcast_address and
+                ip not in (server.address.ip, server.dns) and pub != server.public,
+                "Saved peer conflicts with the server configuration.")
+    expected = {pub: [f"{ip}/32"] for ip, pub in peers.values()}
+    active = set()
+    for line in run(WG, "show", server.iface, "allowed-ips").splitlines():
+        pub, *routes = line.split()
+        require(expected.get(pub) == routes,
+                "Unknown peer or changed allowed IPs. Refusing to overwrite live settings.")
+        active.add(pub)
+    return active
+
+
+def activate(server, ip, pub):
+    run(WG, "set", server.iface, "peer", pub, "allowed-ips", f"{ip}/32")
+
+
+def restore(expected=None):
+    with locked(expected) as (server, peers):
+        active = check_live(peers, server)
+        for ip, pub in peers.values():
+            if pub not in active:
+                activate(server, ip, pub)
+
+
+def render(ip, server, *, qr, conf, nm):
+    """Build every requested format from a single new device key pair."""
+    private = key(run(WG, "genkey"))
+    public = key(run(WG, "pubkey", data=private + "\n"))
+    profile = (f"[Interface]\nPrivateKey = {private}\nAddress = {ip}/32\nDNS = {server.dns}\n\n"
+               f"[Peer]\nPublicKey = {server.public}\nEndpoint = {server.endpoint}\n"
+               "AllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n")
+    # Keep secrets out of command arguments and shell history.
+    image = run(QR, "-t", "ANSIUTF8", "-m", "4", "-l", "M", data=profile) if qr else None
+    files = {}
+    if conf:
+        files[f"{server.iface}.conf"] = profile
+    if nm:
+        files[f"{server.iface}.nmconnection"] = (
+            f"[connection]\nid={server.iface}\nuuid={uuid.uuid4()}\n"
+            f"type=wireguard\ninterface-name={server.iface}\nautoconnect=false\n\n"
+            f"[wireguard]\nprivate-key={private}\npeer-routes=true\n"
+            "ip4-auto-default-route=true\nip6-auto-default-route=true\n\n"
+            f"[wireguard-peer.{server.public}]\nendpoint={server.endpoint}\n"
+            "allowed-ips=0.0.0.0/0;::/0;\npersistent-keepalive=25\n\n"
+            f"[ipv4]\nmethod=manual\naddress1={ip}/32\ndns={server.dns};\n"
+            f"route1={server.dns}/32\ndns-priority=-100\ndns-search=~.;\n\n"
+            "[ipv6]\nmethod=link-local\nignore-auto-dns=true\n"
+        )
+    return public, image, files
+
+
+def check_screen(image, count):
+    rows = re.sub(r"\x1b\[[0-9;]*m", "", image).splitlines()
+    require(rows, "Could not render a QR code.")
+    width = max(max(map(len, rows)) + 1, 76)
+    height = len(rows) + count + 5
+    size = shutil.get_terminal_size()
+    require(size.columns >= width and size.lines >= height,
+            f"Resize the terminal to at least {width} columns by {height} rows.")
+
+
+@contextmanager
+def exports(files):
+    """Expose requested files to the sudo caller only while the prompt is open."""
+    if not files:
+        yield []
+        return
+    with tempfile.TemporaryDirectory(prefix="wg-peerkit-", dir=RUNTIME) as folder:
+        paths = []
+        for filename, contents in files.items():
+            dest = Path(folder) / filename
+            fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(contents)
+                stream.flush()
+                if os.geteuid() == 0 and "SUDO_UID" in os.environ:
+                    os.fchown(fd, int(os.environ["SUDO_UID"]), -1)
+            paths.append(dest)
+        # Allow traversal but keep the caller from replacing files in this directory.
+        os.chmod(folder, 0o711)
+        yield paths
+
+
+def deliver(ip, image, files):
+    with exports(files) as paths:
+        try:
+            if image:
+                print("\033[?1049h\033[H\033[2J", end="")
+                print(f"WireGuard > + > Scan QR code > Save. Address {ip}/32")
+                print(image)
+            if paths:
+                print("Copy before pressing Enter. Each file contains the same private key.")
+                for path in paths:
+                    print(path)
+            input("Peer active. Enter closes this export. Ctrl+C revokes access. ")
+        finally:
+            if image:
+                print("\033[H\033[2J\033[?1049l", end="", flush=True)
+
+
+def remove(server, name, pub):
+    run(WG, "set", server.iface, "peer", pub, "remove")
+    (DIR / f"{name}.peer").unlink()
+
+
+def register(server, peers, name, addr, pub):
+    path = DIR / f"{name}.peer"
+    with tempfile.NamedTemporaryFile(mode="w", dir=DIR, delete=False) as tmp:
+        tmp.write(f"{server.iface} {server.public} {addr} {pub}\n")
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    try:
+        os.replace(tmp.name, path)
+        activate(server, addr, pub)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        if path.exists():
+            # A timed-out wg set may already have reached the kernel.
+            active = check_live({**peers, name: (addr, pub)}, server)
+            if pub in active:
+                remove(server, name, pub)
+            else:
+                path.unlink()
+        raise
+
+
+def add(name, *, qr=False, conf=False, nm=False):
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "Use an interactive terminal.")
+    qr = qr or not (conf or nm)
+    with locked() as (server, peers):
+        require(name not in peers, "Name already in use. Revoke the old peer before replacing it.")
+        check_live(peers, server)
+        used = {server.address.ip, server.dns}
+        used.update(ip for ip, _ in peers.values())
+        addr = next((ip for ip in server.address.network.hosts() if ip not in used), None)
+        require(addr is not None, "No available addresses.")
+        pub, image, files = render(addr, server, qr=qr, conf=conf, nm=nm)
+        if qr:
+            check_screen(image, len(files))
+        require(pub != server.public and all(k != pub for _, k in peers.values()),
+                "Generated key already in use. Refusing to register it.")
+        register(server, peers, name, addr, pub)
+    try:
+        deliver(addr, image, files)
+    except BaseException:
+        # Another admin may have replaced this peer while the export was open.
+        with locked(server.iface) as (current, peers):
+            if current.public == server.public and peers.get(name) == (addr, pub):
+                remove(current, name, pub)
+        raise
+    print(f"Export closed for {name} ({addr}).")
+
+
+def revoke(name):
+    with locked() as (server, peers):
+        require(name in peers, "Unknown peer.")
+        addr, pub = peers[name]
+    if input(f"Revoke {name} ({addr})? Type the name to confirm: ") != name:
+        raise ValueError("Cancelled.")
+    with locked(server.iface) as (current, peers):
+        require(current.public == server.public and peers.get(name) == (addr, pub),
+                "Peer changed during confirmation. Check the registry again.")
+        remove(current, name, pub)
+    print(f"Revoked {name}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    enroll = commands.add_parser("add", help="Register one device and export its profile")
+    enroll.add_argument("name")
+    enroll.add_argument("--qr", action="store_true", help="Show a QR code (default)")
+    enroll.add_argument("--conf", action="store_true", help="Export a WireGuard .conf")
+    enroll.add_argument("--nm", "--networkmanager", action="store_true",
+                        help="Export a NetworkManager .nmconnection")
+    commands.add_parser("revoke", help="Remove a peer").add_argument("name")
+    commands.add_parser("list", help="List registered peers and addresses")
+    commands.add_parser("restore", help="Restore registered peers at interface startup").add_argument("interface")
+    args = parser.parse_args()
+    require(os.geteuid() == 0, "Run this command as root.")
+    require(not DIR.is_symlink() and DIR.is_dir() and DIR.stat().st_uid == 0 and
+            not DIR.stat().st_mode & 0o077, f"Use a root-owned {DIR} directory with mode 0700.")
+    if args.action == "add":
+        add(device(args.name), qr=args.qr, conf=args.conf, nm=args.nm)
+    elif args.action == "revoke":
+        revoke(device(args.name))
+    elif args.action == "restore":
+        restore(args.interface)
+    else:
+        with locked() as (server, peers):
+            active = check_live(peers, server)
+            for name, (ip, pub) in peers.items():
+                print(f"{name:31} {ip!s:15} {'configured' if pub in active else 'missing'}")
+            print(f"{server.iface} | {len(peers)} registered")
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.signal(signal.SIGHUP, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"{Path(exc.cmd[0]).name} failed. Check the interface and peer list.")
+    except (KeyError, IndexError, OSError, ValueError) as exc:
+        sys.exit(f"Error: {exc}")
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Cancelled.")
