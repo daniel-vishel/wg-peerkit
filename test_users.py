@@ -34,6 +34,9 @@ class Enrollment(unittest.TestCase):
         self.seed = 10
         self.addr = "10.90.0.1"
         self.fail = False
+        limits = patch.object(users.resource, "setrlimit")
+        self.set_limit = limits.start()
+        self.addCleanup(limits.stop)
         for mock in (patch.object(users, "DIR", self.folder),
                      patch.object(users, "run", self.fake_run),
                      patch("shutil.get_terminal_size", return_value=os.terminal_size((120, 55))),
@@ -142,6 +145,30 @@ class Enrollment(unittest.TestCase):
         with patch.object(users, "key", side_effect=[sample(4)]), self.assertRaises(ValueError):
             users.restore("wg-test")
         self.assertFalse(self.live)
+
+    def test_restore_with_restricted_service_permissions(self):
+        self.add("phone")
+        self.set_limit.assert_called_once_with(users.resource.RLIMIT_CORE, (0, 0))
+        self.set_limit.reset_mock()
+        self.set_limit.side_effect = PermissionError(13, "Permission denied")
+        self.live.clear()
+        self.folder.chmod(0o500)
+        try:
+            users.restore("wg-test")
+        finally:
+            self.folder.chmod(0o700)
+        self.set_limit.assert_not_called()
+        self.assertEqual(self.live, {sample(13): "10.90.0.2/32"})
+        self.assertFalse((self.folder / ".lock").exists())
+
+    def test_add_stops_before_key_generation_if_limit_denied(self):
+        self.set_limit.side_effect = PermissionError(13, "Permission denied")
+        with self.assertRaisesRegex(ValueError, "RLIMIT_CORE"):
+            self.add("phone")
+        self.assertEqual(self.seed, 10)
+        self.assertFalse(self.live)
+        self.assertFalse(users.load(users.settings()))
+        users.deliver.assert_not_called()
 
     def test_formats(self):
         users.add("laptop", conf=True, nm=True)

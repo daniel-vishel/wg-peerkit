@@ -107,10 +107,14 @@ def load(server):
 
 @contextmanager
 def locked(expected=None):
-    with (DIR / ".lock").open("a") as lock:
+    # Lock the registry directory itself so a startup hook only needs read access.
+    lock = os.open(DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         server = settings(expected)
         yield server, load(server)
+    finally:
+        os.close(lock)
 
 
 def check_live(peers, server):
@@ -246,6 +250,12 @@ def register(server, peers, name, addr, pub):
 
 def add(name, *, qr=False, conf=False, nm=False):
     require(sys.stdin.isatty() and sys.stdout.isatty(), "Use an interactive terminal.")
+    # Only enrollment handles a client's private key. A restricted PostUp hook
+    # must be able to restore public peers without changing process limits.
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as exc:
+        raise ValueError("Cannot set RLIMIT_CORE. Stopping before key generation.") from exc
     qr = qr or not (conf or nm)
     with locked() as (server, peers):
         require(name not in peers, "Name already in use. Revoke the old peer before replacing it.")
@@ -320,7 +330,6 @@ def interrupted(signum, frame):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     try:
